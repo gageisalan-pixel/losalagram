@@ -1,0 +1,244 @@
+name: Build LosalaDevGram
+
+# Put this file at .github/workflows/test1.yml inside your FORK of Nekogram/Nekogram.
+# It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
+# Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
+# Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
+#                   GOOGLE_SERVICES_JSON (base64), MAPS_API_KEY
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "ABI to build (arm64-v8a is fastest and fits most phones)"
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - armeabi-v7a,arm64-v8a,x86,x86_64
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Safety net: fetch any submodule folder that is still empty.
+      - name: Fetch missing submodules
+        run: |
+          [ -f .gitmodules ] || exit 0
+          git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | while read key path; do
+            name="${key#submodule.}"; name="${name%.path}"
+            url=$(git config -f .gitmodules --get "submodule.$name.url")
+            if [ -z "$(ls -A "$path" 2>/dev/null)" ]; then
+              echo "Cloning $url -> $path"
+              rm -rf "$path"
+              git clone --depth 1 --recursive --shallow-submodules "$url" "$path"
+            fi
+          done
+
+      - name: Check Telegram API credentials
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
+            echo "::error::Add repository secrets API_ID and API_HASH (from https://my.telegram.org)"
+            exit 1
+          fi
+
+      - name: Apply LosalaDevGram rebrand
+        run: |
+          python3 - <<'PY'
+          import os, re, glob, sys
+
+          def read(p): return open(p, encoding='utf-8').read()
+          def write(p, s): open(p, 'w', encoding='utf-8', newline='').write(s)
+
+          def sub(path, old, new, required=True):
+              if not os.path.exists(path):
+                  print(('ERROR' if required else 'warn'), 'missing file', path); 
+                  if required: sys.exit(1)
+                  return
+              s = read(path)
+              if old not in s:
+                  print(('ERROR' if required else 'warn'), 'pattern not found in', path, '->', old[:50].replace('\n', ' '))
+                  if required: sys.exit(1)
+                  return
+              write(path, s.replace(old, new, 1))
+
+          # ---- 1. package id
+          sub('gradle.properties', 'APP_PACKAGE=tw.nekomimi.nekogram', 'APP_PACKAGE=com.losala.devgram')
+
+          # ---- 2. app name
+          sub('TMessagesProj/src/main/res/values/strings_neko.xml',
+              '<string name="Nekogram" translatable="false">Nekogram</string>',
+              '<string name="Nekogram" translatable="false">LosalaDevGram</string>')
+          for f in glob.glob('TMessagesProj/src/main/res/values*/strings.xml'):
+              s = read(f)
+              s2 = re.sub(r'(<string name="AppName"[^>]*>)[^<]*(</string>)', r'\1LosalaDevGram\2', s)
+              s2 = re.sub(r'(<string name="AppNameBeta"[^>]*>)[^<]*(</string>)', r'\1LosalaDevGram Beta\2', s2)
+              if s2 != s: write(f, s2)
+
+          # ---- 3. disable analytics / sentry
+          p = 'TMessagesProj/src/main/java/tw/nekomimi/nekogram/helpers/AnalyticsHelper.java'
+          sub(p, 'public static boolean analyticsDisabled = false;', 'public static boolean analyticsDisabled = true;', False)
+          sub(p, '    public static void start(Application application) {\n',
+              '    public static void start(Application application) {\n        // LosalaDevGram: analytics and crash reporting are disabled.\n        analyticsDisabled = true;\n        sendBugReport = false;\n        if (true) return;\n', False)
+
+          # ---- 4. remove upstream native signature check (kills any build not signed with the original key)
+          sub('TMessagesProj/jni/jni.c',
+              "    if (!check_signature()) {\n        return JNI_ERR;\n    }\n\n",
+              "    // LosalaDevGram: upstream signature/package check removed\n\n")
+
+          # ---- 5. app module build.gradle
+          p = 'TMessagesProj_App/build.gradle'
+          s = read(p)
+          s = s.replace("    id 'com.google.gms.google-services'\n    id 'io.sentry.android.gradle'\n", "")
+          s = re.sub(r"sentry \{.*?\n\}\n", "// Firebase push is optional: only applied when google-services.json is present.\nif (file('google-services.json').exists()) {\n    apply plugin: 'com.google.gms.google-services'\n}\n", s, count=1, flags=re.S)
+          s = s.replace('manifestPlaceholders = [MAPS_API_KEY: localProperties.get("mapsApiKey")]', 'manifestPlaceholders = [MAPS_API_KEY: localProperties.getProperty("mapsApiKey", "")]')
+          s = s.replace('"Nekogram-${output.versionName.get()}', '"LosalaDevGram-${output.versionName.get()}')
+          old = '        include "armeabi-v7a", "arm64-v8a", "x86", "x86_64"\n'
+          if old in s:
+              s = s.replace(old, '        include(*(project.findProperty("ABI_FILTER") ?: "armeabi-v7a,arm64-v8a,x86,x86_64").toString().split(","))\n')
+          else:
+              print('warn: abi include line not found')
+          write(p, s)
+
+          # ---- 6. library module build.gradle
+          p = 'TMessagesProj/build.gradle'
+          lines = read(p).split('\n'); out = []
+          for l in lines:
+              if 'buildConfigField("String","API_HASH"' in l:
+                  l = '            buildConfigField("String","API_HASH", "\\"${localProperties.getProperty("apiHash", "")}\\"")'
+              elif 'buildConfigField("String","SENTRY_DSN"' in l:
+                  l = '            buildConfigField("String","SENTRY_DSN", "\\"${localProperties.getProperty("sentryDsn", "")}\\"")'
+              elif 'buildConfigField("String","HELPER_BOT_USERNAME"' in l:
+                  l = '            buildConfigField("String","HELPER_BOT_USERNAME", localProperties.getProperty("helperBotUsername") ? "\\"${localProperties.getProperty("helperBotUsername")}\\"" : "null")'
+              out.append(l)
+          s = '\n'.join(out)
+          old2 = "    defaultConfig {\n        vectorDrawables.generatedDensities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi']\n"
+          new2 = old2 + "\n        // LosalaDevGram: -PABI_FILTER=arm64-v8a builds only that ABI (much faster)\n        ndk {\n            abiFilters.addAll((project.findProperty('ABI_FILTER') ?: 'armeabi-v7a,arm64-v8a,x86,x86_64').toString().split(','))\n        }\n"
+          if old2 in s: s = s.replace(old2, new2, 1)
+          else: print('warn: defaultConfig anchor not found (ABI filter not applied)')
+          write(p, s)
+
+          # ---- 7. rename neko -> losala, nekogram -> losaladev (external links/usernames/libraries are kept)
+          SKIP_FILES = {'README.md', 'LICENSE', '.gitmodules'}
+          SKIP_DIRS = {'.git', 'node_modules'}
+          PROTECT = [
+              re.compile(r'https?://[^\s"\'<>)\]]*', re.I),
+              re.compile(r'(?:t\.me|telegram\.me)/(?:s/)?[A-Za-z0-9_]+', re.I),
+              re.compile(r'\bs/nekosettings/?', re.I),
+              re.compile(r'@\w*neko\w*', re.I),
+              re.compile(r'[A-Za-z0-9.-]*nekogram\.app\b', re.I),
+              re.compile(r'neko\.crowdin\.com', re.I),
+              re.compile(r'\bapp\.nekogram\.[A-Za-z0-9_.]*', re.I),
+          ]
+          def rep(s):
+              for a, b in (('Nekogram', 'LosalaDev'), ('nekogram', 'losaladev'), ('NEKOGRAM', 'LOSALADEV'),
+                           ('Neko', 'Losala'), ('neko', 'losala'), ('NEKO', 'LOSALA')):
+                  s = s.replace(a, b)
+              return s
+          def transform(text):
+              saved = []
+              def mask(m):
+                  saved.append(m.group(0)); return '\x00%d\x00' % (len(saved) - 1)
+              for p in PROTECT:
+                  text = p.sub(lambda m: mask(m) if re.search('neko', m.group(0), re.I) else m.group(0), text)
+              text = rep(text)
+              return re.sub('\x00(\\d+)\x00', lambda m: saved[int(m.group(1))], text)
+
+          changed = 0
+          for dp, dn, fn in os.walk('.'):
+              dn[:] = [d for d in dn if d not in SKIP_DIRS]
+              for f in fn:
+                  if f in SKIP_FILES: continue
+                  p = os.path.join(dp, f)
+                  if os.path.islink(p): continue
+                  try: t = read(p)
+                  except Exception: continue
+                  if 'neko' not in t.lower(): continue
+                  n = transform(t)
+                  if n != t: write(p, n); changed += 1
+          print('files changed', changed)
+          ren = 0
+          for dp, dn, fn in os.walk('.', topdown=False):
+              if '.git' in dp.split(os.sep): continue
+              for name in fn + dn:
+                  if 'neko' in name.lower():
+                      os.rename(os.path.join(dp, name), os.path.join(dp, rep(name))); ren += 1
+          print('paths renamed', ren)
+
+          # ---- 8. beta label fix (after rename)
+          sub('TMessagesProj/src/main/res/values/strings_losala.xml',
+              '<string name="LosalaDevBeta" translatable="false">LosalaDev Beta</string>',
+              '<string name="LosalaDevBeta" translatable="false">LosalaDevGram Beta</string>', False)
+          print('done')
+          PY
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Set up ccache
+        uses: Chocobo1/setup-ccache-action@v1
+        with:
+          remove_stale_cache: false
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "build-tools;37.0.0 ndk;27.3.13750724 platforms;android-37.0 cmake;3.22.1"
+
+      - name: Configure Gradle
+        run: |
+          mkdir -p ~/.gradle
+          echo 'org.gradle.caching=true' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.parallel=true' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8 -XX:+UseParallelGC' >> ~/.gradle/gradle.properties
+
+      - name: Configure secrets
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          KEYSTORE_JKS: ${{ secrets.KEYSTORE_JKS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          echo "apiId=$API_ID" >> local.properties
+          echo "apiHash=$API_HASH" >> local.properties
+          [ -n "$MAPS_API_KEY" ] && echo "mapsApiKey=$MAPS_API_KEY" >> local.properties
+          if [ -n "$KEYSTORE_JKS" ]; then
+            echo "$KEYSTORE_JKS" | base64 --decode > "$GITHUB_WORKSPACE/keystore.jks"
+            echo "storeFile=$GITHUB_WORKSPACE/keystore.jks" >> local.properties
+            echo "storePassword=$KEYSTORE_PASSWORD" >> local.properties
+            echo "keyAlias=$KEY_ALIAS" >> local.properties
+            echo "keyPassword=$KEY_PASSWORD" >> local.properties
+          fi
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            echo "$GOOGLE_SERVICES_JSON" | base64 --decode > TMessagesProj_App/google-services.json
+          fi
+          exit 0
+
+      - name: Build APK
+        run: ./gradlew assembleRelease -PABI_FILTER=${{ inputs.abi }} --stacktrace
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: LosalaDevGram-apk
+          path: TMessagesProj_App/build/outputs/apk/release/*.apk
+          
