@@ -1,7 +1,7 @@
 name: Build LosalaDevGram
 
-# Put this file at .github/workflows/test1.yml inside your FORK of Nekogram/Nekogram.
-# It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
+# Put this file at .github/workflows/test2.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
+# If the repo has no source, it downloads Nekogram from upstream. It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
 # Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
 # Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
 #                   GOOGLE_SERVICES_JSON (base64), MAPS_API_KEY
@@ -29,6 +29,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      # If this repo does not contain the Nekogram source yet (not a fork),
+      # download it from upstream, submodules included.
+      - name: Get Nekogram source if missing
+        run: |
+          if [ -f gradle.properties ] && [ -d TMessagesProj ]; then
+            echo "Source already present in this repo."
+            exit 0
+          fi
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Nekogram/Nekogram.git "$RUNNER_TEMP/upstream"
+          (cd "$RUNNER_TEMP/upstream" && tar --exclude='.git' --exclude='.github' -cf - .) | tar -xf -
+          ls
 
       # Safety net: fetch any submodule folder that is still empty.
       - name: Fetch missing submodules
@@ -241,4 +253,3 @@ jobs:
         with:
           name: LosalaDevGram-apk
           path: TMessagesProj_App/build/outputs/apk/release/*.apk
-          
