@@ -1,7 +1,8 @@
 name: Build LosalaDevGram
 
-# Low-memory + low-disk version (fixes "No space left on device").
-# Put this file at .github/workflows/test4.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
+# Low-memory + low-disk version, app version 1.0, own credits/channel/site, no source-code/donate rows.
+# Also swaps in branding/icon.png (app icon) and branding/notification.png (status-bar icon) if they exist in the repo.
+# Put this file at .github/workflows/test10.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
 # If the repo has no source, it downloads Nekogram from upstream. It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
 # Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
 # Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
@@ -223,6 +224,119 @@ jobs:
               '<string name="LosalaDevBeta" translatable="false">LosalaDev Beta</string>',
               '<string name="LosalaDevBeta" translatable="false">LosalaDevGram Beta</string>', False)
           print('done')
+
+          # ---- 9. version 1.0, credits, channel, site, remove "View source code" and "Donate"
+          def regex_file(path, pattern, repl, flags=0):
+              s = read(path); n, c = re.subn(pattern, repl, s, flags=flags)
+              if c: write(path, n)
+              return c
+
+          def regex_all(exts, pattern, repl, label, flags=0):
+              total = 0
+              for dp, dn, fn in os.walk('.'):
+                  dn[:] = [d for d in dn if d not in SKIP_DIRS and d != 'jni']
+                  for f in fn:
+                      if f.endswith(exts):
+                          p = os.path.join(dp, f)
+                          try: s = read(p)
+                          except Exception: continue
+                          n, c = re.subn(pattern, repl, s, flags=flags)
+                          if c: write(p, n); total += c
+              print(label, '->', total, 'replacement(s)')
+              if total == 0: print('warn: nothing changed for', label)
+
+          if regex_file('gradle.properties', r'^APP_VERSION_NAME=.*$', 'APP_VERSION_NAME=1.0', re.M) == 0: print('warn: APP_VERSION_NAME not found')
+          if regex_file('gradle.properties', r'^APP_VERSION_CODE=.*$', 'APP_VERSION_CODE=1', re.M) == 0: print('warn: APP_VERSION_CODE not found')
+          regex_all(('.java', '.kt', '.xml'), r'@Duang', '@ggisalan', 'credit @Duang -> @ggisalan')
+          regex_all(('.xml',), r'(<string name="OfficialChannelUsername"[^>]*>)[^<]*(</string>)', r'\1losalagramupdates\2', 'channel -> losalagramupdates')
+          regex_all(('.java', '.kt'), r'https://nekogram\.app/download', 'https://losalagram-dev.netlify.app', 'download link')
+          regex_all(('.java', '.kt'), r'"https://nekogram\.app"', '"https://losalagram-dev.netlify.app"', 'site url')
+          regex_all(('.java', '.kt'), r'"nekogram\.app"', '"losalagram-dev.netlify.app"', 'site label')
+          found = [os.path.join(dp, 'LosalaSettingsActivity.java') for dp, dn, fn in os.walk('.') if 'LosalaSettingsActivity.java' in fn and '.git' not in dp.split(os.sep)]
+          if not found: print('warn: LosalaSettingsActivity.java not found (rows not removed)')
+          for p in found:
+              a = regex_file(p, r'^[ \t]*items\.add\(UItem\.\w+\((?:sourceCodeRow|donateRow)\b[^\n]*\n', '', re.M)
+              b = regex_file(p, r'^[ \t]*searchResultList\.add\(new SearchResult\((?:20002|20004),[^\n]*\n', '', re.M)
+              print('removed rows:', a, 'list items,', b, 'search items from', p)
+              if a != 2 or b != 2: print('warn: expected 2 + 2 removals')
+          print('left over nekogram.app:')
+          os.system("grep -rIn 'nekogram\\.app' --include=*.java --include=*.kt --include=*.xml . | grep -v '/jni/' | cut -c1-160 | head -10")
+          print('done 2')
+          PY
+
+      # Uses branding/icon.png (app icon) and branding/notification.png (status-bar icon) from your repo, if present.
+      - name: Apply app icon and notification icon
+        run: |
+          python3 -c "import PIL" 2>/dev/null || python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
+          python3 - <<'PY'
+          import os, sys
+          res = 'TMessagesProj/src/main/res'
+          if not os.path.isdir(res):
+              print('ERROR: res folder not found:', res); sys.exit(1)
+          from PIL import Image, ImageDraw, ImageFilter
+
+          # ---------- 1) app icon (branding/icon.png) ----------
+          src = 'branding/icon.png'
+          if os.path.exists(src):
+              im = Image.open(src).convert('RGB')
+              w, h = im.size
+              s = min(w, h)
+              im = im.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
+
+              def circle(img):
+                  out = img.convert('RGBA')
+                  m = Image.new('L', out.size, 0)
+                  ImageDraw.Draw(m).ellipse((0, 0, out.size[0] - 1, out.size[1] - 1), fill=255)
+                  out.putalpha(m)
+                  return out
+
+              # adaptive icon (Android 8+): sharp picture inside the safe zone over a blurred copy of itself
+              canvas = im.resize((432, 432), Image.LANCZOS).filter(ImageFilter.GaussianBlur(24))
+              canvas.paste(im.resize((312, 312), Image.LANCZOS), (60, 60))
+              os.makedirs(res + '/drawable-nodpi', exist_ok=True)
+              canvas.save(res + '/drawable-nodpi/ic_launcher_losala.png')
+              with open(res + '/mipmap-anydpi-v26/ic_launcher.xml', 'w', encoding='utf-8') as f:
+                  f.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                          '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                          '    <background android:drawable="@color/ic_launcher_background" />\n'
+                          '    <foreground android:drawable="@drawable/ic_launcher_losala" />\n'
+                          '</adaptive-icon>\n')
+              # round icons for older Android + in-app logo
+              for d, px in {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}.items():
+                  icon = circle(im.resize((px, px), Image.LANCZOS))
+                  os.makedirs('%s/mipmap-%s' % (res, d), exist_ok=True)
+                  icon.save('%s/mipmap-%s/ic_launcher.png' % (res, d))
+                  p = '%s/drawable-%s/ic_launcher_dr.webp' % (res, d)
+                  if os.path.exists(p):
+                      icon.save(p, 'WEBP', quality=95)
+              print('App icon replaced from', src)
+          else:
+              print('No branding/icon.png - keeping the default app icon.')
+
+          # ---------- 2) status-bar notification icon (branding/notification.png: white shape on transparent) ----------
+          src = 'branding/notification.png'
+          if os.path.exists(src):
+              im = Image.open(src)
+              alpha = im.convert('RGBA').split()[3]
+              if alpha.getextrema() == (255, 255):      # no transparency: use brightness instead
+                  alpha = im.convert('L')
+              bbox = alpha.getbbox()
+              if bbox:
+                  alpha = alpha.crop(bbox)
+                  side = max(alpha.size)
+                  sq = Image.new('L', (side, side), 0)
+                  sq.paste(alpha, ((side - alpha.size[0]) // 2, (side - alpha.size[1]) // 2))
+                  alpha = sq
+              for d, px in {'mdpi': 24, 'hdpi': 36, 'xhdpi': 48, 'xxhdpi': 72, 'xxxhdpi': 96}.items():
+                  inner = max(1, round(px * 0.92))     # small margin so the shape does not touch the edges
+                  a = alpha.resize((inner, inner), Image.LANCZOS)
+                  out = Image.new('RGBA', (px, px), (255, 255, 255, 0))
+                  out.paste(Image.new('RGBA', (inner, inner), (255, 255, 255, 255)), ((px - inner) // 2, (px - inner) // 2), a)
+                  os.makedirs('%s/drawable-%s' % (res, d), exist_ok=True)
+                  out.save('%s/drawable-%s/notification.webp' % (res, d), 'WEBP', lossless=True)
+              print('Notification icon replaced from', src)
+          else:
+              print('No branding/notification.png - keeping the default notification icon.')
           PY
 
       - uses: actions/setup-java@v4
@@ -302,3 +416,4 @@ jobs:
         with:
           name: LosalaDevGram-apk
           path: TMessagesProj_App/build/outputs/apk/release/*.apk
+          
