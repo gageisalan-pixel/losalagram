@@ -1,8 +1,9 @@
 name: Build LosalaDevGram
 
 # Low-memory + low-disk version, app version 1.0, own credits/channel/site, no source-code/donate rows.
+# Ads hidden + local Premium (UI only; switches HIDE_ADS / LOCAL_PREMIUM are inside the rebrand step).
 # Also swaps in branding/icon.png (app icon) and branding/notification.png (status-bar icon) if they exist in the repo.
-# Put this file at .github/workflows/test10.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
+# Put this file at .github/workflows/test13.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
 # If the repo has no source, it downloads Nekogram from upstream. It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
 # Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
 # Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
@@ -259,6 +260,19 @@ jobs:
               b = regex_file(p, r'^[ \t]*searchResultList\.add\(new SearchResult\((?:20002|20004),[^\n]*\n', '', re.M)
               print('removed rows:', a, 'list items,', b, 'search items from', p)
               if a != 2 or b != 2: print('warn: expected 2 + 2 removals')
+          # ---- 10. ads hidden + local Premium (these only change what THIS app shows; Telegram's servers still decide what is allowed)
+          HIDE_ADS = True        # set to False to keep sponsored messages
+          LOCAL_PREMIUM = True   # set to False to keep the real Premium status
+          MC = 'TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java'
+          UC = 'TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java'
+          def must(n, label):
+              print(('ok   ' if n else 'warn: NOT APPLIED ') + label)
+          if HIDE_ADS:
+              must(regex_file(MC, r'(public boolean isSponsoredDisabled\(\) \{)', r'\1\n        if (true) return true; // LosalaDevGram: ads hidden'), 'ads: isSponsoredDisabled')
+              must(regex_file(MC, r'(public SponsoredMessagesInfo getSponsoredMessages\(long dialogId\) \{)', r'\1\n        if (true) return null; // LosalaDevGram: ads hidden'), 'ads: getSponsoredMessages')
+          if LOCAL_PREMIUM:
+              must(regex_file(UC, r'(public boolean isPremium\(\) \{\s*TLRPC\.User user = currentUser;\s*if \(user == null\) \{\s*return false;\s*\}\s*)return user\.premium;', r'\1return true; // LosalaDevGram: local Premium (this app only)', re.S), 'premium: UserConfig.isPremium')
+              must(regex_file(MC, r'return currentUser != null && currentUser\.premium && !isSupportUser\(currentUser\);', 'return currentUser != null && (currentUser.premium || currentUser.id == getUserConfig().getClientUserId()) && !isSupportUser(currentUser);'), 'premium: isPremiumUser(self)')
           print('left over nekogram.app:')
           os.system("grep -rIn 'nekogram\\.app' --include=*.java --include=*.kt --include=*.xml . | grep -v '/jni/' | cut -c1-160 | head -10")
           print('done 2')
