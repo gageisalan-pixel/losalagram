@@ -1,7 +1,7 @@
 name: Build LosalaDevGram
 
-# Low-memory version (for private repos: 2 cores / 7 GB RAM).
-# Put this file at .github/workflows/test3.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
+# Low-memory + low-disk version (fixes "No space left on device").
+# Put this file at .github/workflows/test4.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
 # If the repo has no source, it downloads Nekogram from upstream. It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
 # Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
 # Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
@@ -34,9 +34,19 @@ jobs:
       # Low-memory setup: free disk space and add swap so a 2-core / 7 GB runner survives the build.
       - name: Free disk space and add swap
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/node_modules "$AGENT_TOOLSDIRECTORY/CodeQL" 2>/dev/null || true
+          df -h / /mnt
+          # Remove big preinstalled tools we do not use (the Android SDK is reinstalled below into $HOME/android-sdk)
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules \
+            /usr/local/lib/android /usr/share/swift /usr/local/julia* /usr/share/miniconda /opt/az /opt/microsoft \
+            /usr/local/graalvm /usr/local/share/powershell /usr/lib/google-cloud-sdk /usr/lib/firefox 2>/dev/null || true
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"/CodeQL "$AGENT_TOOLSDIRECTORY"/Python "$AGENT_TOOLSDIRECTORY"/PyPy \
+            "$AGENT_TOOLSDIRECTORY"/Ruby "$AGENT_TOOLSDIRECTORY"/go 2>/dev/null || true
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean >/dev/null 2>&1 || true
+          echo "ANDROID_HOME=$HOME/android-sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$HOME/android-sdk" >> "$GITHUB_ENV"
           sudo swapoff -a 2>/dev/null || true
-          for size in 10G 6G 4G; do
+          for size in 8G 6G 4G; do
             if sudo fallocate -l $size /mnt/swapfile 2>/dev/null; then
               sudo chmod 600 /mnt/swapfile
               sudo mkswap /mnt/swapfile >/dev/null && sudo swapon /mnt/swapfile && { echo "Swap $size enabled"; break; }
@@ -55,8 +65,11 @@ jobs:
             exit 0
           fi
           git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Nekogram/Nekogram.git "$RUNNER_TEMP/upstream"
-          (cd "$RUNNER_TEMP/upstream" && tar --exclude='.git' --exclude='.github' -cf - .) | tar -xf -
+          rm -rf "$RUNNER_TEMP/upstream/.git" "$RUNNER_TEMP/upstream/.github"
+          find "$RUNNER_TEMP/upstream" -mindepth 1 -maxdepth 1 -exec mv -f {} ./ \;
+          rm -rf "$RUNNER_TEMP/upstream"
           ls
+          df -h /
 
       # Safety net: fetch any submodule folder that is still empty.
       - name: Fetch missing submodules
@@ -223,6 +236,8 @@ jobs:
           remove_stale_cache: false
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
 
       - uses: android-actions/setup-android@v3
         with:
@@ -236,7 +251,7 @@ jobs:
           org.gradle.parallel=false
           org.gradle.workers.max=2
           org.gradle.vfs.watch=false
-          org.gradle.caching=true
+          org.gradle.caching=false
           kotlin.compiler.execution.strategy=in-process
           EOF
 
@@ -275,7 +290,12 @@ jobs:
             if echo "$ALL" | grep -q "$t"; then EXCL="$EXCL -x $t"; fi
           done
           echo "Excluding:$EXCL"
+          df -h /
           ./gradlew assembleRelease -PABI_FILTER=${{ inputs.abi }} $EXCL --stacktrace
+
+      - name: Disk usage report
+        if: always()
+        run: df -h / /mnt
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
