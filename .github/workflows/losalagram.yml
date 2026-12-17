@@ -3,7 +3,8 @@ name: Build LosalaDevGram
 # Low-memory + low-disk version, app version 1.0, own credits/channel/site, no source-code/donate rows.
 # Premium emoji in messages work for every user of this app, cat splash/intro/AI-tab icons. Reactions you tap are remembered on this device. Emoji badges after chat names (badges.json on the site), status that stays, AI tab, icon picker with image import, AI tab (@losalagram_ai_bot), emoji status that stays, ads hidden + local Premium (UI only; switches HIDE_ADS / LOCAL_PREMIUM are inside the rebrand step).
 # Also swaps in branding/icon.png (app icon) and branding/notification.png (status-bar icon) if they exist in the repo.
-# Put this file at .github/workflows/test19.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
+# Retries downloads that fail with "429 Too Many Requests" and keeps the Gradle cache.
+# Put this file at .github/workflows/test20.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
 # If the repo has no source, it downloads Nekogram from upstream. It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
 # Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
 # Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
@@ -37,14 +38,20 @@ jobs:
       - name: Free disk space and add swap
         run: |
           df -h / /mnt
-          # Remove big preinstalled tools we do not use (the Android SDK is reinstalled below into $HOME/android-sdk)
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules \
-            /usr/local/lib/android /usr/share/swift /usr/local/julia* /usr/share/miniconda /opt/az /opt/microsoft \
-            /usr/local/graalvm /usr/local/share/powershell /usr/lib/google-cloud-sdk /usr/lib/firefox 2>/dev/null || true
-          sudo rm -rf "$AGENT_TOOLSDIRECTORY"/CodeQL "$AGENT_TOOLSDIRECTORY"/Python "$AGENT_TOOLSDIRECTORY"/PyPy \
-            "$AGENT_TOOLSDIRECTORY"/Ruby "$AGENT_TOOLSDIRECTORY"/go 2>/dev/null || true
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo apt-get clean >/dev/null 2>&1 || true
+          AVAIL=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          if [ "${AVAIL:-0}" -lt 40 ]; then
+            echo "Only ${AVAIL} GB free: removing big tools we do not use"
+            # Remove big preinstalled tools we do not use (the Android SDK is reinstalled below into $HOME/android-sdk)
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules \
+              /usr/local/lib/android /usr/share/swift /usr/local/julia* /usr/share/miniconda /opt/az /opt/microsoft \
+              /usr/local/graalvm /usr/local/share/powershell /usr/lib/google-cloud-sdk /usr/lib/firefox 2>/dev/null || true
+            sudo rm -rf "$AGENT_TOOLSDIRECTORY"/CodeQL "$AGENT_TOOLSDIRECTORY"/Python "$AGENT_TOOLSDIRECTORY"/PyPy \
+              "$AGENT_TOOLSDIRECTORY"/Ruby "$AGENT_TOOLSDIRECTORY"/go 2>/dev/null || true
+            sudo docker system prune -af >/dev/null 2>&1 || true
+            sudo apt-get clean >/dev/null 2>&1 || true
+          else
+            echo "${AVAIL} GB free: no cleanup needed"
+          fi
           echo "ANDROID_HOME=$HOME/android-sdk" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$HOME/android-sdk" >> "$GITHUB_ENV"
           sudo swapoff -a 2>/dev/null || true
@@ -475,8 +482,6 @@ jobs:
           remove_stale_cache: false
 
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-disabled: true
 
       - uses: android-actions/setup-android@v3
         with:
@@ -492,6 +497,10 @@ jobs:
           org.gradle.vfs.watch=false
           org.gradle.caching=false
           kotlin.compiler.execution.strategy=in-process
+          systemProp.org.gradle.internal.repository.max.retries=8
+          systemProp.org.gradle.internal.repository.initial.backoff=3000
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=120000
           EOF
 
       - name: Configure secrets
@@ -522,15 +531,26 @@ jobs:
 
       - name: Build APK
         run: |
+          # Run a command again (after a pause) if it fails: downloads sometimes fail with "429 Too Many Requests".
+          retry() {
+            local max=$1; shift
+            local n=1
+            until "$@"; do
+              if [ "$n" -ge "$max" ]; then return 1; fi
+              echo "::warning::Command failed (try $n of $max). Waiting $((n * 60)) seconds, then trying again." >&2
+              sleep $((n * 60))
+              n=$((n + 1))
+            done
+          }
           # Lint is a big memory user and not needed for an APK, so skip it when its tasks exist.
           EXCL=""
-          ALL=$(./gradlew tasks --all -q 2>/dev/null || true)
+          ALL=$(retry 2 ./gradlew tasks --all -q 2>/dev/null || true)
           for t in lintVitalAnalyzeRelease lintVitalReportRelease lintVitalRelease; do
             if echo "$ALL" | grep -q "$t"; then EXCL="$EXCL -x $t"; fi
           done
           echo "Excluding:$EXCL"
           df -h /
-          ./gradlew assembleRelease -PABI_FILTER=${{ inputs.abi }} $EXCL --stacktrace
+          retry 4 ./gradlew assembleRelease -PABI_FILTER=${{ inputs.abi }} $EXCL --stacktrace
 
       - name: Disk usage report
         if: always()
