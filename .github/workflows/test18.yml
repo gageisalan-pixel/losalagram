@@ -1,9 +1,9 @@
 name: Build LosalaDevGram
 
 # Low-memory + low-disk version, app version 1.0, own credits/channel/site, no source-code/donate rows.
-# Reactions you tap are remembered on this device. Emoji badges after chat names (badges.json on the site), status that stays, AI tab, icon picker with image import, AI tab (@losalagram_ai_bot), emoji status that stays, ads hidden + local Premium (UI only; switches HIDE_ADS / LOCAL_PREMIUM are inside the rebrand step).
+# Premium emoji in messages work for every user of this app, cat splash/intro/AI-tab icons. Reactions you tap are remembered on this device. Emoji badges after chat names (badges.json on the site), status that stays, AI tab, icon picker with image import, AI tab (@losalagram_ai_bot), emoji status that stays, ads hidden + local Premium (UI only; switches HIDE_ADS / LOCAL_PREMIUM are inside the rebrand step).
 # Also swaps in branding/icon.png (app icon) and branding/notification.png (status-bar icon) if they exist in the repo.
-# Put this file at .github/workflows/test18.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
+# Put this file at .github/workflows/test19.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
 # If the repo has no source, it downloads Nekogram from upstream. It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
 # Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
 # Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
@@ -330,6 +330,25 @@ jobs:
           must(regex_file(MO, r'(this\.isSaved = isSavedMessages \|\| getDialogId\(message\) == UserConfig\.getInstance\(accountNum\)\.getClientUserId\(\);)', r'\1\n        tw.losalamimi.losaladev.helpers.LocalReactions.apply(accountNum, message);'), 'reactions: put them back on load')
           must(regex_file(MO, r'(public static void updateReactions\(TLRPC\.Message message, TLRPC\.TL_messageReactions reactions\) \{.*?message\.reactions = reactions;\s*message\.flags \|= 1048576;)', r'\1\n        tw.losalamimi.losaladev.helpers.LocalReactions.apply(UserConfig.selectedAccount, message);', re.S), 'reactions: keep them after server updates')
 
+          # ---- 14. Premium emoji in messages you send stay (this app only) + cat icon on the AI tab
+          write_new(HELPERS + 'LocalCustomEmoji.java', 'package tw.losalamimi.losaladev.helpers;\n\nimport android.content.Context;\nimport android.content.SharedPreferences;\n\nimport org.telegram.messenger.ApplicationLoader;\nimport org.telegram.messenger.FileLog;\nimport org.telegram.messenger.MessageObject;\nimport org.telegram.tgnet.TLRPC;\n\nimport java.net.URLDecoder;\nimport java.net.URLEncoder;\nimport java.util.ArrayList;\nimport java.util.Collections;\n\n/**\n * Keeps the Premium (custom) emoji you typed in messages you sent. Telegram removes them for accounts\n * that are not really Premium, so after the chat reloads they would turn into the plain emoji.\n * Here they are remembered on this device and put back. Only this app shows them.\n */\npublic class LocalCustomEmoji {\n    private static SharedPreferences prefs() {\n        return ApplicationLoader.applicationContext.getSharedPreferences("losala_local_emoji", Context.MODE_PRIVATE);\n    }\n\n    private static String key(long dialogId, int messageId) {\n        return dialogId + "_" + messageId;\n    }\n\n    private static boolean hasCustomEmojiAt(ArrayList<TLRPC.MessageEntity> list, int offset) {\n        for (TLRPC.MessageEntity e : list) {\n            if (e instanceof TLRPC.TL_messageEntityCustomEmoji && e.offset == offset) {\n                return true;\n            }\n        }\n        return false;\n    }\n\n    private static void add(ArrayList<TLRPC.MessageEntity> list, int offset, int length, long documentId) {\n        TLRPC.TL_messageEntityCustomEmoji e = new TLRPC.TL_messageEntityCustomEmoji();\n        e.offset = offset;\n        e.length = length;\n        e.document_id = documentId;\n        list.add(e);\n    }\n\n    private static void sort(ArrayList<TLRPC.MessageEntity> list) {\n        Collections.sort(list, (a, b) -> a.offset != b.offset ? Integer.compare(a.offset, b.offset) : Integer.compare(a.length, b.length));\n    }\n\n    /**\n     * Called when Telegram confirms a message you sent. local = the message as you wrote it,\n     * serverEntities = the entity list Telegram returned (custom emoji missing). Puts the custom emoji back into that list.\n     */\n    public static void onSent(TLRPC.Message local, long dialogId, int serverId, String serverText, ArrayList<TLRPC.MessageEntity> serverEntities) {\n        try {\n            if (local == null || local.entities == null || local.message == null || serverText == null || serverEntities == null) {\n                return;\n            }\n            StringBuilder record = new StringBuilder();\n            boolean changed = false;\n            for (TLRPC.MessageEntity e : new ArrayList<>(local.entities)) {\n                if (!(e instanceof TLRPC.TL_messageEntityCustomEmoji)) {\n                    continue;\n                }\n                if (e.offset < 0 || e.length <= 0 || e.offset + e.length > local.message.length()) {\n                    continue;\n                }\n                String alt = local.message.substring(e.offset, e.offset + e.length);\n                if (!serverText.regionMatches(e.offset, alt, 0, alt.length())) {\n                    continue;\n                }\n                long doc = ((TLRPC.TL_messageEntityCustomEmoji) e).document_id;\n                record.append(e.offset).append(\',\').append(e.length).append(\',\').append(doc).append(\',\').append(URLEncoder.encode(alt, "UTF-8")).append(\';\');\n                if (!hasCustomEmojiAt(serverEntities, e.offset)) {\n                    add(serverEntities, e.offset, e.length, doc);\n                    changed = true;\n                }\n            }\n            if (record.length() > 0) {\n                prefs().edit().putString(key(dialogId, serverId), record.toString()).apply();\n            }\n            if (changed) {\n                sort(serverEntities);\n            }\n        } catch (Throwable t) {\n            FileLog.e(t);\n        }\n    }\n\n    /** Puts remembered custom emoji back onto a message that was just loaded. */\n    public static void apply(TLRPC.Message msg) {\n        if (msg == null || msg.message == null || msg.message.isEmpty()) {\n            return;\n        }\n        try {\n            String record = prefs().getString(key(MessageObject.getDialogId(msg), msg.id), null);\n            if (record == null || record.isEmpty()) {\n                return;\n            }\n            if (msg.entities == null) {\n                msg.entities = new ArrayList<>();\n            }\n            boolean changed = false;\n            for (String item : record.split(";")) {\n                String[] p = item.split(",", 4);\n                if (p.length < 4) {\n                    continue;\n                }\n                int offset = Integer.parseInt(p[0]);\n                int length = Integer.parseInt(p[1]);\n                long doc = Long.parseLong(p[2]);\n                String alt = URLDecoder.decode(p[3], "UTF-8");\n                if (offset < 0 || length <= 0 || !msg.message.regionMatches(offset, alt, 0, alt.length()) || hasCustomEmojiAt(msg.entities, offset)) {\n                    continue;\n                }\n                add(msg.entities, offset, length, doc);\n                changed = true;\n            }\n            if (changed) {\n                sort(msg.entities);\n                msg.flags |= 128;\n            }\n        } catch (Throwable t) {\n            FileLog.e(t);\n        }\n    }\n}\n')
+          must(regex_file(SMH, r'(newMsgObj\.entities = res\.entities;)', r'tw.losalamimi.losaladev.helpers.LocalCustomEmoji.onSent(newMsgObj, MessageObject.getDialogId(newMsgObj), res.id, newMsgObj.message, res.entities);\n                            \\1'), 'premium emoji: short reply path')
+          must(regex_file(SMH, r'(msgObj\.messageOwner\.entities = message\.entities;)', r'tw.losalamimi.losaladev.helpers.LocalCustomEmoji.onSent(msgObj.messageOwner, MessageObject.getDialogId(message), message.id, message.message, message.entities);\n                                \\1'), 'premium emoji: full reply path')
+          must(regex_file(MO, r'(tw\.losalamimi\.losaladev\.helpers\.LocalReactions\.apply\(accountNum, message\);)', r'\1\n        tw.losalamimi.losaladev.helpers.LocalCustomEmoji.apply(message);'), 'premium emoji: put back on load')
+          must(regex_file(J + 'org/telegram/ui/Components/glass/GlassTabView.java', r'NEWS\(R\.raw\.tab_news\),', 'NEWS(TabAnimationType.STATIC, R.drawable.losala_cat_tab),'), 'AI tab: cat icon')
+
+          # ---- 15. premium emoji for everyone who uses this app: turn on the built-in "local custom emoji" and make it use the REAL Premium status
+          # (it converts Premium emoji into a link Telegram keeps; the app turns it back into the animated emoji for every user of this app)
+          must(regex_file(UC, r'(    public boolean isPremium\(\) \{)', '    public boolean isRealPremium() {\n        TLRPC.User user = currentUser;\n        return user != null && user.premium;\n    }\n\n\\1'), 'emoji link: UserConfig.isRealPremium')
+          MH = [os.path.join(dp, f) for dp, dn, fn in os.walk(J + 'tw') for f in fn if f == 'MessageHelper.java']
+          if not MH: print('warn: MessageHelper.java not found')
+          for mp in MH:
+              must(regex_file(mp, r'(canUseLocalCustomEmojis\(int account\) \{\s*return \w+\.localCustomEmoji && !UserConfig\.getInstance\(account\)\.)isPremium\(\)', r'\1isRealPremium()'), 'emoji link: uses real Premium status')
+          CF = [os.path.join(dp, f) for dp, dn, fn in os.walk(J + 'tw') for f in fn if f == 'LosalaConfig.java']
+          for cp in CF:
+              must(regex_file(cp, r'public static boolean localCustomEmoji = false;', 'public static boolean localCustomEmoji = true;'), 'emoji link: on by default')
+              must(regex_file(cp, r'localCustomEmoji = preferences\.getBoolean\("localCustomEmoji", false\);', 'localCustomEmoji = preferences.getBoolean("localCustomEmoji", true);'), 'emoji link: default when loading settings')
+
           print('left over nekogram.app:')
           os.system("grep -rIn 'nekogram\\.app' --include=*.java --include=*.kt --include=*.xml . | grep -v '/jni/' | cut -c1-160 | head -10")
           print('done 2')
@@ -410,6 +429,37 @@ jobs:
                   os.makedirs('%s/drawable-%s' % (res, d), exist_ok=True)
                   out.save('%s/drawable-%s/notification.webp' % (res, d), 'WEBP', lossless=True)
               print('Notification icon replaced from', src)
+
+              # ---- the same cat on the AI tab, the start-up splash screen and the login intro logo ----
+              ACCENT = (46, 155, 214)
+              def white_cat(size):
+                  a = alpha.resize((size, size), Image.LANCZOS)
+                  cat = Image.new('RGBA', (size, size), (255, 255, 255, 0))
+                  cat.putalpha(a)
+                  return cat
+              # AI tab icon (tinted by the app's colors, so it must be a plain shape)
+              for d, px in {'mdpi': 24, 'hdpi': 36, 'xhdpi': 48, 'xxhdpi': 72, 'xxxhdpi': 96}.items():
+                  os.makedirs('%s/drawable-%s' % (res, d), exist_ok=True)
+                  white_cat(px).save('%s/drawable-%s/losala_cat_tab.webp' % (res, d), 'WEBP', lossless=True)
+              # start-up splash screen (Android 12+): cat inside the round area the system draws, on the accent color
+              splash = Image.new('RGBA', (960, 960), (255, 255, 255, 0))
+              splash.paste(white_cat(400), (280, 280), white_cat(400))
+              os.makedirs(res + '/drawable-nodpi', exist_ok=True)
+              splash.save(res + '/drawable-nodpi/ic_launcher_animated.png')
+              vec = res + '/drawable/ic_launcher_animated.xml'
+              if os.path.exists(vec):
+                  os.remove(vec)
+              colors = res + '/values/color_launcher.xml'
+              if os.path.exists(colors):
+                  t = open(colors, encoding='utf-8').read()
+                  t2 = t.replace('#C4DEFF', '#2E9BD6')
+                  open(colors, 'w', encoding='utf-8').write(t2)
+              # intro logo on the login screen
+              intro = Image.new('RGBA', (400, 400), (0, 0, 0, 0))
+              ImageDraw.Draw(intro).ellipse((0, 0, 399, 399), fill=ACCENT + (255,))
+              intro.paste(white_cat(250), (75, 75), white_cat(250))
+              intro.save(res + '/drawable/ic_launcher_intro.webp', 'WEBP', lossless=True)
+              print('Splash, intro and AI tab icons created')
           else:
               print('No branding/notification.png - keeping the default notification icon.')
           PY
