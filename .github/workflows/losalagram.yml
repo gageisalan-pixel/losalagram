@@ -3,8 +3,9 @@ name: Build LosalaDevGram
 # Low-memory + low-disk version, app version 1.0, own credits/channel/site, no source-code/donate rows.
 # Premium emoji in messages work for every user of this app, cat splash/intro/AI-tab icons. Reactions you tap are remembered on this device. Emoji badges after chat names (badges.json on the site), status that stays, AI tab, icon picker with image import, AI tab (@losalagram_ai_bot), emoji status that stays, ads hidden + local Premium (UI only; switches HIDE_ADS / LOCAL_PREMIUM are inside the rebrand step).
 # Also swaps in branding/icon.png (app icon) and branding/notification.png (status-bar icon) if they exist in the repo.
+# Also prints the build error in the Annotations box when it fails.
 # Retries downloads that fail with "429 Too Many Requests" and keeps the Gradle cache.
-# Put this file at .github/workflows/test20.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
+# Put this file at .github/workflows/test21.yml in any GitHub repo (a fork of Nekogram/Nekogram or an empty repo).
 # If the repo has no source, it downloads Nekogram from upstream. It applies the LosalaDevGram rebrand to the source on the runner, then builds the APK.
 # Required repo secrets: API_ID, API_HASH (from https://my.telegram.org)
 # Optional secrets: KEYSTORE_JKS (base64), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD,
@@ -531,26 +532,52 @@ jobs:
 
       - name: Build APK
         run: |
-          # Run a command again (after a pause) if it fails: downloads sometimes fail with "429 Too Many Requests".
-          retry() {
-            local max=$1; shift
-            local n=1
-            until "$@"; do
-              if [ "$n" -ge "$max" ]; then return 1; fi
-              echo "::warning::Command failed (try $n of $max). Waiting $((n * 60)) seconds, then trying again." >&2
-              sleep $((n * 60))
-              n=$((n + 1))
-            done
-          }
+          set -o pipefail
+          LOG="$RUNNER_TEMP/gradle.log"
+          : > "$LOG"
           # Lint is a big memory user and not needed for an APK, so skip it when its tasks exist.
           EXCL=""
-          ALL=$(retry 2 ./gradlew tasks --all -q 2>/dev/null || true)
+          ALL=$(./gradlew tasks --all -q 2>/dev/null || true)
           for t in lintVitalAnalyzeRelease lintVitalReportRelease lintVitalRelease; do
             if echo "$ALL" | grep -q "$t"; then EXCL="$EXCL -x $t"; fi
           done
           echo "Excluding:$EXCL"
           df -h /
-          retry 4 ./gradlew assembleRelease -PABI_FILTER=${{ inputs.abi }} $EXCL --stacktrace
+          # Run the build again only when it failed because of a download problem (for example "429 Too Many Requests").
+          # A real code or resource error is reported right away instead of being repeated for an hour.
+          NET='429|Too Many Requests|Could not (GET|HEAD|resolve)|Connection (reset|refused|timed out)|Read timed out|Remote host terminated|Premature end|Received status code 5'
+          n=1
+          max=4
+          while true; do
+            start=$(wc -l < "$LOG")
+            if ./gradlew assembleRelease -PABI_FILTER=${{ inputs.abi }} $EXCL --stacktrace 2>&1 | tee -a "$LOG"; then
+              exit 0
+            fi
+            if ! tail -n +$((start + 1)) "$LOG" | grep -qE "$NET"; then
+              echo "::warning::The build failed, and not because of a download problem, so it will not be repeated."
+              exit 1
+            fi
+            if [ "$n" -ge "$max" ]; then exit 1; fi
+            echo "::warning::Download problem (try $n of $max). Waiting $((n * 60)) seconds, then trying again."
+            sleep $((n * 60))
+            n=$((n + 1))
+          done
+
+      - name: Show the build error
+        if: failure()
+        run: |
+          LOG="$RUNNER_TEMP/gradle.log"
+          [ -f "$LOG" ] || exit 0
+          echo "Lines that explain the failure (also shown in the Annotations box at the top of this page):"
+          grep -E "error:|AAPT:|^e: |What went wrong|Execution failed for task|Could not resolve|OutOfMemoryError|No space left|Java heap space|ninja: build stopped|Duplicate resources|FAILED$" "$LOG" | awk '!seen[$0]++' | head -12 | while IFS= read -r line; do
+            echo "::error::${line:0:400}"
+          done || true
+          {
+            echo "### Build error (last part of the Gradle log)"
+            echo '```'
+            grep -n -A14 "What went wrong" "$LOG" | tail -45
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Disk usage report
         if: always()
